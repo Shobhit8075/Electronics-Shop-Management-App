@@ -1,5 +1,11 @@
 # React + Vite
 
+## Install on a phone
+
+The deployed app is installable as a PWA over HTTPS. On Android, open the Vercel URL in Chrome and choose **Install app** (or **Add to Home screen**). On iPhone, open it in Safari, tap **Share**, then **Add to Home Screen**.
+
+The app shell can be cached, but shop data and actions still use the Render API and require an internet connection.
+
 This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
 
 Currently, two official plugins are available:
