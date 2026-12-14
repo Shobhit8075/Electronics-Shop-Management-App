@@ -74,7 +74,7 @@ const Profile = ({ user, onUpdated }) => {
             </div>
             <div className="form-field">
               <label htmlFor="profile-email">Email address</label>
-              <input id="profile-email" name="email" type="email" autoComplete="email" value={form.email} onChange={updateForm} required />
+              <input id="profile-email" name="email" type="email" autoComplete="email" value={form.email} readOnly />
             </div>
             <div className="form-field">
               <label htmlFor="profile-phone">Phone number</label>

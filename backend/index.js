@@ -3,9 +3,18 @@ const cors = require('cors');
 const express = require('express');
 const mongoose = require('mongoose');
 const apiRoutes = require('./routes/api');
+const Customer = require('./models/Customer');
+const Expense = require('./models/Expense');
+const Product = require('./models/Product');
+const Purchase = require('./models/Purchase');
+const Sale = require('./models/Sale');
+const ServiceJob = require('./models/ServiceJob');
+const Supplier = require('./models/Supplier');
+const User = require('./models/User');
 
 const app = express();
 const frontendOrigin = process.env.FRONTEND_URL || 'http://localhost:5175';
+const shopModels = [Customer, Expense, Product, Purchase, Sale, ServiceJob, Supplier];
 
 app.use(cors({ origin: frontendOrigin }));
 app.use(express.json({ limit: '1mb' }));
@@ -17,9 +26,6 @@ app.use('/api', apiRoutes);
 
 app.use((error, _req, res, _next) => {
   if (error.code === 11000) {
-    if (error.keyPattern?.accountKey) {
-      return res.status(409).json({ message: 'Shop admin is already set up. Please sign in.' });
-    }
     return res.status(409).json({ message: 'That email, phone number, or SKU is already in use.' });
   }
   if (error.name === 'ValidationError') {
@@ -42,6 +48,16 @@ const start = async () => {
     throw new Error('Set JWT_SECRET to a random value of at least 32 characters.');
   }
   await mongoose.connect(process.env.MONGO_URI);
+  const firstUser = await User.findOne().sort({ createdAt: 1 });
+  if (firstUser) {
+    await Promise.all(shopModels.map((Model) =>
+      Model.updateMany(
+        { $or: [{ userId: { $exists: false } }, { userId: null }] },
+        { $set: { userId: firstUser._id } }
+      )
+    ));
+  }
+  await Promise.all(shopModels.map((Model) => Model.syncIndexes()));
   const port = Number(process.env.PORT) || 3001;
   app.listen(port, () => console.log(`Chaurasia Electronics API listening on port ${port}`));
 };

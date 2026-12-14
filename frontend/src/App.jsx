@@ -99,7 +99,6 @@ const todayLabel = new Intl.DateTimeFormat('en-IN', { dateStyle: 'medium' }).for
 
 const App = () => {
   const [user, setUser] = useState(null);
-  const [setupComplete, setSetupComplete] = useState(false);
   const [booting, setBooting] = useState(true);
   const [authError, setAuthError] = useState('');
   const [page, setPage] = useState('dashboard');
@@ -111,25 +110,16 @@ const App = () => {
   useEffect(() => {
     let active = true;
     const loadSession = async () => {
-      try {
-        const status = await api.get('/auth/status');
-        if (!active) return;
-        setSetupComplete(status.data.setupComplete);
-
-        const token = localStorage.getItem('chaurasia_electronics_token');
-        if (token) {
-          try {
-            const response = await api.get('/auth/me');
-            if (active) setUser(response.data.user);
-          } catch {
-            localStorage.removeItem('chaurasia_electronics_token');
-          }
+      const token = localStorage.getItem('chaurasia_electronics_token');
+      if (token) {
+        try {
+          const response = await api.get('/auth/me');
+          if (active) setUser(response.data.user);
+        } catch {
+          localStorage.removeItem('chaurasia_electronics_token');
         }
-      } catch (error) {
-        if (active) setAuthError(error.response?.data?.message || 'Could not connect to the shop server.');
-      } finally {
-        if (active) setBooting(false);
       }
+      if (active) setBooting(false);
     };
 
     loadSession();
@@ -207,11 +197,9 @@ const App = () => {
   if (!user) {
     return (
       <AuthScreen
-        setupComplete={setupComplete}
         initialError={authError}
         onAuthenticated={(nextUser) => {
           setUser(nextUser);
-          setSetupComplete(true);
           setAuthError('');
         }}
       />

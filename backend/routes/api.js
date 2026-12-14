@@ -1,5 +1,7 @@
 const crypto = require('crypto');
 const express = require('express');
+const mongoose = require('mongoose');
+const AuthChallenge = require('../models/AuthChallenge');
 const Customer = require('../models/Customer');
 const Expense = require('../models/Expense');
 const Product = require('../models/Product');
@@ -10,6 +12,7 @@ const Supplier = require('../models/Supplier');
 const User = require('../models/User');
 const authenticate = require('../middleware/authenticate');
 const { createToken, hashPassword, verifyPassword } = require('../utils/auth');
+const { sendOtpEmail } = require('../utils/email');
 
 const router = express.Router();
 
@@ -33,14 +36,63 @@ const asNumber = (value, label, { min = 0, integer = false } = {}) => {
 const makeReference = (prefix) =>
   `${prefix}-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
+const userFilter = (req) => ({ userId: req.userId });
+const aggregateUserId = (req) => new mongoose.Types.ObjectId(req.userId);
+const hashOtp = (email, purpose, code) =>
+  crypto.createHmac('sha256', process.env.JWT_SECRET).update(`${email}:${purpose}:${code}`).digest('hex');
+
+const sendOtp = async (email, purpose, data = {}) => {
+  const existing = await AuthChallenge.findOne({ email, purpose });
+  if (existing && Date.now() - existing.createdAt.getTime() < 60_000) {
+    fail(429, 'Please wait one minute before requesting another code.');
+  }
+
+  const code = String(crypto.randomInt(100000, 1000000));
+  const challengeData = {
+    ...data,
+    email,
+    purpose,
+    codeHash: hashOtp(email, purpose, code),
+    attempts: 0,
+    expiresAt: new Date(Date.now() + 10 * 60_000),
+  };
+  if (existing) Object.assign(existing, challengeData);
+  const challenge = existing || new AuthChallenge(challengeData);
+  await challenge.save();
+  try {
+    await sendOtpEmail(email, code, purpose);
+  } catch (error) {
+    await AuthChallenge.deleteOne({ email, purpose });
+    throw error;
+  }
+};
+
+const verifyOtp = async (email, purpose, code) => {
+  const challenge = await AuthChallenge.findOne({ email, purpose });
+  if (!challenge || challenge.expiresAt <= new Date()) {
+    if (challenge) await challenge.deleteOne();
+    fail(400, 'That code has expired. Request a new one.');
+  }
+
+  const expected = Buffer.from(challenge.codeHash, 'hex');
+  const actual = Buffer.from(hashOtp(email, purpose, code), 'hex');
+  if (expected.length !== actual.length || !crypto.timingSafeEqual(expected, actual)) {
+    challenge.attempts += 1;
+    if (challenge.attempts >= 5) await challenge.deleteOne();
+    else await challenge.save();
+    fail(400, 'That code is incorrect or expired.');
+  }
+  return challenge;
+};
+
 const listHistory = async (Model, req, searchFields) => {
   const page = asNumber(req.query.page || 1, 'Page', { min: 1, integer: true });
   const limit = Math.min(asNumber(req.query.limit || 50, 'Limit', { min: 1, integer: true }), 100);
   const search = String(req.query.search || '').trim().slice(0, 100);
   const escapedSearch = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const filter = search
+  const filter = { ...userFilter(req), ...(search
     ? { $or: searchFields.map((field) => ({ [field]: { $regex: escapedSearch, $options: 'i' } })) }
-    : {};
+    : {}) };
   const [records, total] = await Promise.all([
     Model.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit),
     Model.countDocuments(filter),
@@ -62,13 +114,7 @@ const serializeUser = (user) => ({
   address: user.address || '',
 });
 
-router.get('/auth/status', route(async (_req, res) => {
-  const setupComplete = (await User.exists()) !== null;
-  res.json({ setupComplete });
-}));
-
-router.post('/auth/setup', route(async (req, res) => {
-  if (await User.exists()) fail(409, 'Shop admin is already set up. Please sign in.');
+router.post('/auth/register', route(async (req, res) => {
   const name = String(req.body.name || '').trim();
   const email = String(req.body.email || '').trim().toLowerCase();
   const password = String(req.body.password || '');
@@ -76,12 +122,14 @@ router.post('/auth/setup', route(async (req, res) => {
   if (name.length < 2) fail(400, 'Enter your name (at least 2 characters).');
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail(400, 'Enter a valid email address.');
   if (password.length < 8) fail(400, 'Password must be at least 8 characters.');
+  if (await User.exists({ email })) fail(409, 'An account already uses this email. Please sign in.');
 
-  const user = await User.create({ name, email, passwordHash: await hashPassword(password) });
-  res.status(201).json({
-    token: createToken(user.id, user.tokenVersion),
-    user: serializeUser(user),
+  const user = await User.create({
+    name,
+    email,
+    passwordHash: await hashPassword(password),
   });
+  res.status(201).json({ token: createToken(user.id, user.tokenVersion), user: serializeUser(user) });
 }));
 
 router.post('/auth/login', route(async (req, res) => {
@@ -97,6 +145,35 @@ router.post('/auth/login', route(async (req, res) => {
     token: createToken(user.id, user.tokenVersion),
     user: serializeUser(user),
   });
+}));
+
+router.post('/auth/password/request-code', route(async (req, res) => {
+  const email = String(req.body.email || '').trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail(400, 'Enter a valid email address.');
+  const user = await User.findOne({ email });
+  if (user) await sendOtp(email, 'reset-password');
+  res.json({ message: 'If an account exists for that email, a reset code has been sent.' });
+}));
+
+router.post('/auth/password/reset', route(async (req, res) => {
+  const email = String(req.body.email || '').trim().toLowerCase();
+  const code = String(req.body.code || '').trim();
+  const password = String(req.body.password || '');
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !/^\d{6}$/.test(code)) {
+    fail(400, 'Enter a valid email and six-digit verification code.');
+  }
+  if (password.length < 8) fail(400, 'Password must be at least 8 characters.');
+  const challenge = await verifyOtp(email, 'reset-password', code);
+  const user = await User.findOne({ email });
+  if (!user) {
+    await challenge.deleteOne();
+    fail(400, 'That code is no longer valid. Request a new one.');
+  }
+  user.passwordHash = await hashPassword(password);
+  user.tokenVersion = (user.tokenVersion || 0) + 1;
+  await user.save();
+  await challenge.deleteOne();
+  res.json({ message: 'Password reset. You can now sign in.' });
 }));
 
 router.use(authenticate);
@@ -128,9 +205,7 @@ router.patch('/auth/profile', route(async (req, res) => {
 
   const user = await User.findById(req.userId);
   if (!user) fail(401, 'Your account could not be found. Please sign in again.');
-  if (await User.exists({ email, _id: { $ne: user._id } })) {
-    fail(409, 'That email address is already in use.');
-  }
+  if (email !== user.email) fail(400, 'The verified account email cannot be changed here.');
 
   user.name = name;
   user.email = email;
@@ -171,36 +246,36 @@ router.patch('/auth/password', route(async (req, res) => {
   });
 }));
 
-router.get('/dashboard', route(async (_req, res) => {
+router.get('/dashboard', route(async (req, res) => {
   const now = new Date();
   const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
   const [productCount, lowStock, sales, monthlySales, monthlyExpenses, serviceCount, recentSales] =
     await Promise.all([
-      Product.countDocuments(),
-      Product.find({ $expr: { $lte: ['$stock', '$reorderLevel'] } })
+      Product.countDocuments(userFilter(req)),
+      Product.find({ ...userFilter(req), $expr: { $lte: ['$stock', '$reorderLevel'] } })
         .sort({ stock: 1 })
         .limit(6)
         .select('name sku stock reorderLevel sellingPrice category'),
       Sale.aggregate([
-        { $match: { createdAt: { $gte: new Date(now.getFullYear(), now.getMonth(), now.getDate()) } } },
+        { $match: { userId: aggregateUserId(req), createdAt: { $gte: new Date(now.getFullYear(), now.getMonth(), now.getDate()) } } },
         { $group: { _id: null, total: { $sum: '$total' }, count: { $sum: 1 } } },
       ]),
       Sale.aggregate([
-        { $match: { createdAt: { $gte: monthStart } } },
+        { $match: { userId: aggregateUserId(req), createdAt: { $gte: monthStart } } },
         { $group: { _id: null, total: { $sum: '$total' } } },
       ]),
       Expense.aggregate([
-        { $match: { spentAt: { $gte: monthStart } } },
+        { $match: { userId: aggregateUserId(req), spentAt: { $gte: monthStart } } },
         { $group: { _id: null, total: { $sum: '$amount' } } },
       ]),
-      ServiceJob.countDocuments({ status: { $ne: 'Completed' } }),
-      Sale.find().sort({ createdAt: -1 }).limit(6).select('invoiceNo customerName total paymentMethod createdAt'),
+      ServiceJob.countDocuments({ ...userFilter(req), status: { $ne: 'Completed' } }),
+      Sale.find(userFilter(req)).sort({ createdAt: -1 }).limit(6).select('invoiceNo customerName total paymentMethod createdAt'),
     ]);
 
   res.json({
     metrics: {
       productCount,
-      lowStockCount: await Product.countDocuments({ $expr: { $lte: ['$stock', '$reorderLevel'] } }),
+      lowStockCount: await Product.countDocuments({ ...userFilter(req), $expr: { $lte: ['$stock', '$reorderLevel'] } }),
       todayRevenue: sales[0]?.total || 0,
       todaySaleCount: sales[0]?.count || 0,
       monthRevenue: monthlySales[0]?.total || 0,
@@ -213,7 +288,7 @@ router.get('/dashboard', route(async (_req, res) => {
 }));
 
 router.get('/products', route(async (req, res) => {
-  const filter = {};
+  const filter = userFilter(req);
   if (req.query.search) {
     const search = String(req.query.search).trim().slice(0, 100);
     const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -231,6 +306,7 @@ router.post('/products', route(async (req, res) => {
     fail(400, 'Product name, SKU, and category are required.');
   }
   const product = await Product.create({
+    userId: req.userId,
     name,
     sku,
     category,
@@ -257,7 +333,7 @@ router.put('/products/:id', route(async (req, res) => {
       });
     }
   }
-  const product = await Product.findByIdAndUpdate(req.params.id, updates, {
+  const product = await Product.findOneAndUpdate({ ...userFilter(req), _id: req.params.id }, updates, {
     returnDocument: 'after',
     runValidators: true,
   });
@@ -268,34 +344,34 @@ router.put('/products/:id', route(async (req, res) => {
 router.delete('/products/:id', route(async (req, res) => {
   const productId = req.params.id;
   const [saleUse, purchaseUse, serviceUse] = await Promise.all([
-    Sale.exists({ 'items.productId': productId }),
-    Purchase.exists({ 'items.productId': productId }),
-    ServiceJob.exists({ productId }),
+    Sale.exists({ ...userFilter(req), 'items.productId': productId }),
+    Purchase.exists({ ...userFilter(req), 'items.productId': productId }),
+    ServiceJob.exists({ ...userFilter(req), productId }),
   ]);
   if (saleUse || purchaseUse || serviceUse) {
     fail(409, 'This product has transaction history and cannot be deleted. Set its stock to zero instead.');
   }
-  const product = await Product.findByIdAndDelete(productId);
+  const product = await Product.findOneAndDelete({ ...userFilter(req), _id: productId });
   if (!product) fail(404, 'Product not found.');
   res.json({ success: true });
 }));
 
-const listRecords = (Model) => route(async (_req, res) => {
+const listRecords = (Model) => route(async (req, res) => {
   const key = Model === Customer ? 'customers' : 'suppliers';
-  res.json({ [key]: await Model.find().sort({ createdAt: -1 }).limit(500) });
+  res.json({ [key]: await Model.find(userFilter(req)).sort({ createdAt: -1 }).limit(500) });
 });
 
 const createContact = (Model, label) => route(async (req, res) => {
   const { name, phone, email, address } = req.body;
   if (!String(name || '').trim()) fail(400, `${label} name is required.`);
-  const record = await Model.create({ name, phone, email, address });
+  const record = await Model.create({ ...userFilter(req), name, phone, email, address });
   res.status(201).json({ [label.toLowerCase()]: record });
 });
 
 router.get('/customers', listRecords(Customer));
 router.post('/customers', createContact(Customer, 'Customer'));
 router.delete('/customers/:id', route(async (req, res) => {
-  const record = await Customer.findByIdAndDelete(req.params.id);
+  const record = await Customer.findOneAndDelete({ ...userFilter(req), _id: req.params.id });
   if (!record) fail(404, 'Customer not found.');
   res.json({ success: true });
 }));
@@ -303,7 +379,7 @@ router.delete('/customers/:id', route(async (req, res) => {
 router.get('/suppliers', listRecords(Supplier));
 router.post('/suppliers', createContact(Supplier, 'Supplier'));
 router.delete('/suppliers/:id', route(async (req, res) => {
-  const record = await Supplier.findByIdAndDelete(req.params.id);
+  const record = await Supplier.findOneAndDelete({ ...userFilter(req), _id: req.params.id });
   if (!record) fail(404, 'Supplier not found.');
   res.json({ success: true });
 }));
@@ -324,14 +400,14 @@ router.post('/sales', route(async (req, res) => {
     fail(400, 'Choose a valid payment method.');
   }
   const discountAmount = asNumber(discount, 'Discount');
-  const customer = customerId ? await Customer.findById(customerId) : null;
+  const customer = customerId ? await Customer.findOne({ ...userFilter(req), _id: customerId }) : null;
   if (customerId && !customer) fail(404, 'Customer not found.');
 
   const saleItems = [];
   let subtotal = 0;
   for (const item of items) {
     const quantity = asNumber(item.quantity, 'Quantity', { min: 1, integer: true });
-    const product = await Product.findById(item.productId);
+    const product = await Product.findOne({ ...userFilter(req), _id: item.productId });
     if (!product) fail(404, 'A selected product could not be found.');
     if (product.stock < quantity) fail(409, `Not enough stock for ${product.name}.`);
     saleItems.push({
@@ -350,7 +426,7 @@ router.post('/sales', route(async (req, res) => {
   try {
     for (const item of saleItems) {
       const updated = await Product.findOneAndUpdate(
-        { _id: item.productId, stock: { $gte: item.quantity } },
+        { ...userFilter(req), _id: item.productId, stock: { $gte: item.quantity } },
         { $inc: { stock: -item.quantity } },
         { returnDocument: 'after' }
       );
@@ -358,6 +434,7 @@ router.post('/sales', route(async (req, res) => {
       decremented.push(item);
     }
     const sale = await Sale.create({
+      userId: req.userId,
       invoiceNo: makeReference('CE'),
       customerId: customer?.id || null,
       customerName: customer?.name || 'Walk-in customer',
@@ -371,7 +448,7 @@ router.post('/sales', route(async (req, res) => {
     return res.status(201).json({ sale });
   } catch (error) {
     await Promise.all(
-      decremented.map((item) => Product.updateOne({ _id: item.productId }, { $inc: { stock: item.quantity } }))
+      decremented.map((item) => Product.updateOne({ ...userFilter(req), _id: item.productId }, { $inc: { stock: item.quantity } }))
     );
     throw error;
   }
@@ -389,7 +466,7 @@ router.get('/purchases', route(async (req, res) => {
 router.post('/purchases', route(async (req, res) => {
   const { items, supplierId } = req.body;
   if (!Array.isArray(items) || items.length === 0) fail(400, 'Add at least one product to the purchase.');
-  const supplier = supplierId ? await Supplier.findById(supplierId) : null;
+  const supplier = supplierId ? await Supplier.findOne({ ...userFilter(req), _id: supplierId }) : null;
   if (supplierId && !supplier) fail(404, 'Supplier not found.');
 
   const purchaseItems = [];
@@ -397,7 +474,7 @@ router.post('/purchases', route(async (req, res) => {
   for (const item of items) {
     const quantity = asNumber(item.quantity, 'Quantity', { min: 1, integer: true });
     const unitCost = asNumber(item.unitCost, 'Unit cost');
-    const product = await Product.findById(item.productId);
+    const product = await Product.findOne({ ...userFilter(req), _id: item.productId });
     if (!product) fail(404, 'A selected product could not be found.');
     purchaseItems.push({ productId: product.id, name: product.name, quantity, unitCost });
     total += quantity * unitCost;
@@ -406,10 +483,11 @@ router.post('/purchases', route(async (req, res) => {
   const incremented = [];
   try {
     for (const item of purchaseItems) {
-      await Product.updateOne({ _id: item.productId }, { $inc: { stock: item.quantity } });
+      await Product.updateOne({ ...userFilter(req), _id: item.productId }, { $inc: { stock: item.quantity } });
       incremented.push(item);
     }
     const purchase = await Purchase.create({
+      userId: req.userId,
       referenceNo: makeReference('PO'),
       supplierId: supplier?.id || null,
       supplierName: supplier?.name || 'Unspecified supplier',
@@ -419,14 +497,14 @@ router.post('/purchases', route(async (req, res) => {
     return res.status(201).json({ purchase });
   } catch (error) {
     await Promise.all(
-      incremented.map((item) => Product.updateOne({ _id: item.productId }, { $inc: { stock: -item.quantity } }))
+      incremented.map((item) => Product.updateOne({ ...userFilter(req), _id: item.productId }, { $inc: { stock: -item.quantity } }))
     );
     throw error;
   }
 }));
 
-router.get('/service-jobs', route(async (_req, res) => {
-  res.json({ jobs: await ServiceJob.find().sort({ createdAt: -1 }).limit(500) });
+router.get('/service-jobs', route(async (req, res) => {
+  res.json({ jobs: await ServiceJob.find(userFilter(req)).sort({ createdAt: -1 }).limit(500) });
 }));
 
 router.post('/service-jobs', route(async (req, res) => {
@@ -434,9 +512,10 @@ router.post('/service-jobs', route(async (req, res) => {
   if (!customerName?.trim() || !customerPhone?.trim() || (!productId && !productName?.trim()) || !issue?.trim()) {
     fail(400, 'Customer, phone, product, and issue details are required.');
   }
-  const product = productId ? await Product.findById(productId) : null;
+  const product = productId ? await Product.findOne({ ...userFilter(req), _id: productId }) : null;
   if (productId && !product) fail(404, 'Selected product was not found.');
   const job = await ServiceJob.create({
+    userId: req.userId,
     jobNo: makeReference('SRV'),
     productId: product?.id || null,
     customerName,
@@ -453,8 +532,8 @@ router.post('/service-jobs', route(async (req, res) => {
 router.patch('/service-jobs/:id', route(async (req, res) => {
   const allowedStatuses = ['Received', 'In progress', 'Ready for pickup', 'Completed'];
   if (!allowedStatuses.includes(req.body.status)) fail(400, 'Choose a valid service status.');
-  const job = await ServiceJob.findByIdAndUpdate(
-    req.params.id,
+  const job = await ServiceJob.findOneAndUpdate(
+    { ...userFilter(req), _id: req.params.id },
     { status: req.body.status },
     { returnDocument: 'after', runValidators: true }
   );
@@ -462,8 +541,8 @@ router.patch('/service-jobs/:id', route(async (req, res) => {
   res.json({ job });
 }));
 
-router.get('/expenses', route(async (_req, res) => {
-  res.json({ expenses: await Expense.find().sort({ spentAt: -1 }).limit(500) });
+router.get('/expenses', route(async (req, res) => {
+  res.json({ expenses: await Expense.find(userFilter(req)).sort({ spentAt: -1 }).limit(500) });
 }));
 
 router.post('/expenses', route(async (req, res) => {
@@ -472,6 +551,7 @@ router.post('/expenses', route(async (req, res) => {
     fail(400, 'Expense title and category are required.');
   }
   const expense = await Expense.create({
+    userId: req.userId,
     title,
     category,
     note,
@@ -482,18 +562,18 @@ router.post('/expenses', route(async (req, res) => {
 }));
 
 router.delete('/expenses/:id', route(async (req, res) => {
-  const expense = await Expense.findByIdAndDelete(req.params.id);
+  const expense = await Expense.findOneAndDelete({ ...userFilter(req), _id: req.params.id });
   if (!expense) fail(404, 'Expense not found.');
   res.json({ success: true });
 }));
 
-router.get('/reports', route(async (_req, res) => {
+router.get('/reports', route(async (req, res) => {
   const start = new Date();
   start.setDate(1);
   start.setHours(0, 0, 0, 0);
   const [salesByDay, categoryStock, topProducts, totals] = await Promise.all([
     Sale.aggregate([
-      { $match: { createdAt: { $gte: start } } },
+      { $match: { userId: aggregateUserId(req), createdAt: { $gte: start } } },
       {
         $group: {
           _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } },
@@ -504,6 +584,7 @@ router.get('/reports', route(async (_req, res) => {
       { $sort: { _id: 1 } },
     ]),
     Product.aggregate([
+      { $match: { userId: aggregateUserId(req) } },
       {
         $group: {
           _id: '$category',
@@ -514,7 +595,7 @@ router.get('/reports', route(async (_req, res) => {
       { $sort: { value: -1 } },
     ]),
     Sale.aggregate([
-      { $match: { createdAt: { $gte: start } } },
+      { $match: { userId: aggregateUserId(req), createdAt: { $gte: start } } },
       { $unwind: '$items' },
       {
         $group: {
@@ -528,11 +609,11 @@ router.get('/reports', route(async (_req, res) => {
     ]),
     Promise.all([
       Sale.aggregate([
-        { $match: { createdAt: { $gte: start } } },
+        { $match: { userId: aggregateUserId(req), createdAt: { $gte: start } } },
         { $group: { _id: null, revenue: { $sum: '$total' }, count: { $sum: 1 } } },
       ]),
       Expense.aggregate([
-        { $match: { spentAt: { $gte: start } } },
+        { $match: { userId: aggregateUserId(req), spentAt: { $gte: start } } },
         { $group: { _id: null, expenses: { $sum: '$amount' } } },
       ]),
     ]),

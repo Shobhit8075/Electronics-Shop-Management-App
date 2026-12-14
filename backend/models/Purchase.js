@@ -2,7 +2,8 @@ const mongoose = require('mongoose');
 
 const purchaseSchema = new mongoose.Schema(
   {
-    referenceNo: { type: String, required: true, unique: true },
+    userId: { type: mongoose.Schema.Types.ObjectId, ref: 'ShopUser', required: true },
+    referenceNo: { type: String, required: true },
     supplierId: { type: mongoose.Schema.Types.ObjectId, ref: 'Supplier', default: null },
     supplierName: { type: String, trim: true, default: 'Unspecified supplier' },
     items: [
@@ -17,5 +18,7 @@ const purchaseSchema = new mongoose.Schema(
   },
   { timestamps: true }
 );
+
+purchaseSchema.index({ userId: 1, referenceNo: 1 }, { unique: true });
 
 module.exports = mongoose.model('Purchase', purchaseSchema);

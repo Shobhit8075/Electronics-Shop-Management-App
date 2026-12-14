@@ -1,8 +1,8 @@
 {
   "id": "/",
-  "name": "Chaurasia Electronics",
-  "short_name": "Chaurasia",
-  "description": "Manage Chaurasia Electronics inventory, billing, purchases, customers and service.",
+  "name": "Store Management App",
+  "short_name": "E-Shop",
+  "description": "Manage Electronics inventory, billing, purchases, customers and service.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

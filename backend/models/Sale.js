@@ -2,7 +2,8 @@ const mongoose = require('mongoose');
 
 const saleSchema = new mongoose.Schema(
   {
-    invoiceNo: { type: String, required: true, unique: true },
+    userId: { type: mongoose.Schema.Types.ObjectId, ref: 'ShopUser', required: true },
+    invoiceNo: { type: String, required: true },
     customerId: { type: mongoose.Schema.Types.ObjectId, ref: 'Customer', default: null },
     customerName: { type: String, trim: true, default: 'Walk-in customer' },
     customerPhone: { type: String, trim: true, default: '' },
@@ -27,5 +28,7 @@ const saleSchema = new mongoose.Schema(
   },
   { timestamps: true }
 );
+
+saleSchema.index({ userId: 1, invoiceNo: 1 }, { unique: true });
 
 module.exports = mongoose.model('Sale', saleSchema);

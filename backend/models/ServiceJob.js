@@ -2,7 +2,8 @@ const mongoose = require('mongoose');
 
 const serviceJobSchema = new mongoose.Schema(
   {
-    jobNo: { type: String, required: true, unique: true },
+    userId: { type: mongoose.Schema.Types.ObjectId, ref: 'ShopUser', required: true },
+    jobNo: { type: String, required: true },
     productId: { type: mongoose.Schema.Types.ObjectId, ref: 'Product', default: null },
     customerName: { type: String, required: true, trim: true, maxlength: 120 },
     customerPhone: { type: String, required: true, trim: true, maxlength: 20 },
@@ -19,5 +20,7 @@ const serviceJobSchema = new mongoose.Schema(
   },
   { timestamps: true }
 );
+
+serviceJobSchema.index({ userId: 1, jobNo: 1 }, { unique: true });
 
 module.exports = mongoose.model('ServiceJob', serviceJobSchema);

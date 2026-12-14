@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const crypto = require('crypto');
 
 const userSchema = new mongoose.Schema(
   {
@@ -10,7 +11,7 @@ const userSchema = new mongoose.Schema(
     upiHandle: { type: String, trim: true, lowercase: true, default: '' },
     address: { type: String, trim: true, default: '', maxlength: 500 },
     tokenVersion: { type: Number, default: 0 },
-    accountKey: { type: String, unique: true, default: 'shop-admin' },
+    accountKey: { type: String, unique: true, default: () => crypto.randomUUID() },
   },
   { timestamps: true }
 );
