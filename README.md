@@ -4,7 +4,7 @@ A separate electronics-shop management app. It does not use or change the PG app
 
 ## Features
 
-- Separate shop accounts with sign-in and email-OTP password recovery
+
 - Dashboard with daily/monthly sales, low-stock items, and service jobs
 - Product catalogue, SKU, price, stock alerts, and warranty duration
 - Quick billing with a customer, discount, payment method, stock deduction, and a readable A4 sale invoice
